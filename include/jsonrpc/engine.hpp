@@ -24,7 +24,7 @@
 //
 //   The host runs it the way an Elm runtime runs update(): feed events,
 //   perform the effects, arm a timer for next_deadline(). The engine is
-//   single-owner by design; the host serialises access. See agentty's
+//   single-owner by design; the host serialises access. See xibe's
 //   docs/PROTOCOL_LIBRARIES.md.
 #pragma once
 

@@ -5,7 +5,7 @@ project(jsonrpc-cpp VERSION 0.1.0 LANGUAGES CXX)
 # dependency but nlohmann/json, and no runtime of any kind (no threads,
 # locks, clocks, futures or I/O). The host drives it.
 #
-# As a subproject (agentty adds it before mcp-cpp and acp-cpp), the parent
+# As a subproject (xibe adds it before mcp-cpp and acp-cpp), the parent
 # supplies nlohmann_json; built on its own, it fetches it.
 
 option(JSONRPC_BUILD_TESTS "Build jsonrpc-cpp's tests" ${PROJECT_IS_TOP_LEVEL})

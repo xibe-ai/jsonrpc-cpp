@@ -74,6 +74,6 @@ If the parent already defines `nlohmann_json::nlohmann_json`, that one is used.
 
 Used by [mcp-cpp](https://github.com/agentty-org/mcp-cpp) and
 [acp-cpp](https://github.com/agentty-org/acp-cpp), driven by
-[agentty](https://github.com/agentty-org/agentty).
+[xibe](https://github.com/agentty-org/agentty).
 
 License: Apache-2.0.
