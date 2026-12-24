@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux / gcc 14
+            os: ubuntu-24.04
+            cxx: g++-14
+          - name: linux / clang 18 + libc++
+            os: ubuntu-24.04
+            cxx: clang++-18
+            cxxflags: -stdlib=libc++
+            apt: libc++-18-dev libc++abi-18-dev
+          - name: macos / apple clang
+            os: macos-latest
+            cxx: clang++
+          - name: windows / msvc
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install packages
+        if: matrix.apt
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends ${{ matrix.apt }}
+      - name: Configure (unix)
+        if: runner.os != 'Windows'
+        env:
+          CXX: ${{ matrix.cxx }}
+          CXXFLAGS: ${{ matrix.cxxflags }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Configure (windows)
+        if: runner.os == 'Windows'
+        run: cmake -S . -B build
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (unix)
+        if: runner.os != 'Windows'
+        run: ctest --test-dir build --output-on-failure --timeout 120
+      - name: Test (windows)
+        if: runner.os == 'Windows'
+        run: ctest --test-dir build -C Debug --output-on-failure --timeout 120
