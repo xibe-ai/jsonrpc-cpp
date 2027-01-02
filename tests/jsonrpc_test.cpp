@@ -281,8 +281,51 @@ void framing() {
 
 }  // namespace
 
+// Frames a peer should never send, and some do.
+void hostile_frames() {
+    Engine e;
+    // A field of the wrong type is an error reply, not an exception.
+    for (const char* v : {"2.0", "null", "[]"}) {
+        auto fx = step(e, Received{std::string{R"({"jsonrpc":)"} + v + R"(,"id":7,"method":"x"})"});
+        check(fx.send.size() == 1 && fx.send[0].find("\"id\":7") != std::string::npos,
+              "a wrong-typed 'jsonrpc' is answered");
+    }
+    // An error with a null id is a broken reply. Answering it starts a loop.
+    check(step(e, Received{R"({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"x"}})"}).send.empty(),
+          "a null-id error gets no answer");
+
+    // One bad character doesn't cost the whole reply.
+    auto one = [&](const std::string& text) {
+        const auto id = request_raw(e, "m", Json::object()).first;
+        return step(e, Received{R"({"jsonrpc":"2.0","id":)" + std::to_string(id.value)
+                                + R"(,"result":{"t":")" + text + "\"}}"});
+    };
+    auto text_of = [](const Effects& fx) {
+        return fx.completed.size() == 1 && fx.completed[0].outcome
+            ? (*fx.completed[0].outcome)["t"].get<std::string>() : std::string{"(none)"};
+    };
+    const std::string bad = "\xEF\xBF\xBD";
+    check(text_of(one("a\\ud83d")) == "a" + bad, "half a surrogate pair");
+    check(text_of(one("a\\ude00b")) == "a" + bad + "b", "the other half");
+    check(text_of(one("caf\xe9")) == "caf" + bad, "a Latin-1 byte");
+    check(text_of(one("\\ud83d\\ude00\xe9")) == "\xF0\x9F\x98\x80" + bad, "a whole pair is kept");
+    check(text_of(one("\\\\ud83d\xe9")) == "\\ud83d" + bad, "an escaped backslash is not an escape");
+
+    // Nesting that would run the stack out fails the one call it answers.
+    const auto id = request_raw(e, "m", Json::object()).first;
+    const int n = 200000;
+    auto fx = step(e, Received{R"({"jsonrpc":"2.0","id":)" + std::to_string(id.value) + R"(,"result":)"
+                               + std::string(n, '[') + std::string(n, ']') + "}"});
+    check(fx.completed.size() == 1 && !fx.completed[0].outcome, "a reply nested too deeply fails its call");
+    auto call = step(e, Received{R"({"jsonrpc":"2.0","id":9,"method":"x","params":)"
+                                 + std::string(n, '[') + std::string(n, ']') + "}"});
+    check(call.calls.empty() && call.send.size() == 1
+              && call.send[0].find("\"id\":9") != std::string::npos, "and a call is refused by id");
+}
+
 int main() {
     std::printf("=== jsonrpc_test ===\n");
+    hostile_frames();
     codecs();
     messages();
     requests_and_replies();

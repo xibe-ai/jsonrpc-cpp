@@ -162,7 +162,7 @@ inline void settle(Engine& e, RequestId id, std::expected<Json, RpcError> outcom
         [&](Received& r) {
             for (auto& parsed : parse(r.line)) {
                 if (!parsed) {
-                    fx.send.push_back(encode(parsed.error()));
+                    if (parsed.error().answer) fx.send.push_back(encode(parsed.error()));
                     continue;
                 }
                 match(*parsed,

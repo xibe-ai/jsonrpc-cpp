@@ -60,6 +60,10 @@ using Message = Sum<Call, Notification, Reply>;
 struct Malformed {
     Maybe<Id> id;
     RpcError  error;
+    // False for a broken REPLY (say, an error with a null id). Answering one
+    // with an error of our own gets the same back from a peer like us, and the
+    // two never stop.
+    bool      answer = true;
 };
 
 // One received frame: one message, or a batch (JSON-RPC 2.0 §6). Each
@@ -69,18 +73,22 @@ using Parsed = List<std::expected<Message, Malformed>>;
 namespace detail {
 
 inline std::expected<Message, Malformed> parse_one(Json j) {
-    if (!j.is_object() || j.value("jsonrpc", "") != "2.0") {
+    const bool is_reply = j.is_object() && !j.contains("method")
+                       && (j.contains("result") || j.contains("error"));
+    // find, not value(): that throws when the field has another type.
+    const auto version = j.is_object() ? j.find("jsonrpc") : j.end();
+    if (!j.is_object() || version == j.end() || *version != "2.0") {
         Maybe<Id> id;
         if (j.is_object()) if (auto it = j.find("id"); it != j.end())
             try { id = from_json<Id>(*it); } catch (const CodecError&) {}
         return std::unexpected(Malformed{std::move(id),
-            RpcError(errc::InvalidRequest, "missing or invalid 'jsonrpc' field")});
+            RpcError(errc::InvalidRequest, "missing or invalid 'jsonrpc' field"), !is_reply});
     }
     Maybe<Id> id;
     if (auto it = j.find("id"); it != j.end() && !it->is_null()) {
         try { id = from_json<Id>(*it); }
         catch (const CodecError& e) {
-            return std::unexpected(Malformed{Nothing, RpcError(errc::InvalidRequest, e.what())});
+            return std::unexpected(Malformed{Nothing, RpcError(errc::InvalidRequest, e.what()), !is_reply});
         }
     }
     auto params = [&]() -> Json {
@@ -107,7 +115,78 @@ inline std::expected<Message, Malformed> parse_one(Json j) {
         }
     }
     return std::unexpected(Malformed{std::move(id),
-        RpcError(errc::InvalidRequest, "neither a call, a notification nor a reply")});
+        RpcError(errc::InvalidRequest, "neither a call, a notification nor a reply"), !is_reply});
+}
+
+// Nesting this deep is no real message, and building, copying and destroying
+// such a value recurses until the stack is gone.
+inline constexpr int kMaxDepth = 512;
+
+[[nodiscard]] inline bool too_deep(std::string_view s) noexcept {
+    int depth = 0;
+    bool in_string = false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > kMaxDepth) return true;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        }
+    }
+    return false;
+}
+
+// A frame one bad character away from parsing: bytes that aren't UTF-8, and
+// half a surrogate pair (`\ud83d` alone, what a JS server sends when it cuts a
+// string in the middle of an emoji), each become U+FFFD.
+[[nodiscard]] inline std::string repair_text(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    const auto unit = [&](std::size_t i) -> int {   // the \uXXXX at i, or -1
+        if (i + 6 > s.size() || s[i] != '\\' || s[i + 1] != 'u') return -1;
+        int v = 0;
+        for (std::size_t k = i + 2; k < i + 6; ++k) {
+            const char c = s[k];
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                        : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0) return -1;
+            v = v * 16 + d;
+        }
+        return v;
+    };
+    for (std::size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c == '\\') {
+            const int u = unit(i);
+            if (u >= 0xD800 && u <= 0xDBFF) {
+                const int lo = unit(i + 6);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) { out += s.substr(i, 12); i += 12; continue; }
+            }
+            if (u >= 0xD800 && u <= 0xDFFF) { out += "\\ufffd"; i += 6; continue; }
+            out += s.substr(i, 2);
+            i += 2;
+            continue;
+        }
+        if (c < 0x80) { out += s[i++]; continue; }
+        const std::size_t len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3
+                              : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        bool ok = len != 0 && i + len <= s.size();
+        for (std::size_t k = 1; ok && k < len; ++k)
+            ok = (static_cast<unsigned char>(s[i + k]) & 0xC0) == 0x80;
+        if (ok && len > 2) {   // overlong forms, surrogates, past U+10FFFF
+            const auto n = static_cast<unsigned char>(s[i + 1]);
+            ok = !(c == 0xE0 && n < 0xA0) && !(c == 0xED && n > 0x9F)
+              && !(c == 0xF0 && n < 0x90) && !(c == 0xF4 && n > 0x8F);
+        }
+        if (ok) { out += s.substr(i, len); i += len; }
+        else    { out += "\xEF\xBF\xBD"; ++i; }
+    }
+    return out;
 }
 
 }  // namespace detail
@@ -116,8 +195,25 @@ inline std::expected<Message, Malformed> parse_one(Json j) {
 // an empty batch is one Malformed (InvalidRequest).
 [[nodiscard]] inline Parsed parse(std::string_view frame) {
     Json j;
+    if (detail::too_deep(frame)) {
+        // Keep the top of it, which says whose message it is: the call it
+        // answers then fails now rather than at its timeout.
+        const RpcError why(errc::ParseError, "the message is nested too deeply");
+        const Json::parser_callback_t top =
+            [](int depth, Json::parse_event_t, Json&) { return depth < 8; };
+        j = Json::parse(frame, top, /*allow_exceptions=*/false);
+        if (!j.is_object()) return {std::unexpected(Malformed{Nothing, why})};
+        auto one = detail::parse_one(std::move(j));
+        if (!one) return {std::move(one)};
+        if (auto* r = std::get_if<Reply>(&*one))
+            return {Message{Reply{std::move(r->id), std::unexpected(why)}}};
+        if (auto* c = std::get_if<Call>(&*one))
+            return {std::unexpected(Malformed{std::move(c->id), why})};
+        return {std::unexpected(Malformed{Nothing, why, false})};
+    }
     try {
-        j = Json::parse(frame);
+        j = Json::parse(frame, nullptr, /*allow_exceptions=*/false);
+        if (j.is_discarded()) j = Json::parse(detail::repair_text(frame));
     } catch (const std::exception& e) {
         // The parser's message quotes the offending bytes. Invalid UTF-8 there
         // would make the error reply itself unencodable, so keep ASCII only.
